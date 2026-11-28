@@ -114,6 +114,13 @@ INTENT_PATTERNS = [
     ("restart",        [r"\brestart\b", r"reboot"]),
     ("sleep",          [r"\bsleep\s*(mode)?\b", r"hibernate"]),
 
+    # ── Camera / Webcam vision ───────────────────────────────────────────────
+    ("camera_preview", [r"(?:open|start|show)\s*(?:the|my)?\s*camera\s*(?:preview|feed|window)",
+                        r"\blive\s*camera\b", r"\bcamera\s*preview\b"]),
+    ("camera_vision",  [r"look\s+through\s*(?:my|the)?\s*camera",
+                        r"(?:what(?:'s| is)\s+(?:in|on)|check|analyze|describe|use)\s*(?:my|the)?\s*(?:camera|webcam)",
+                        r"\bcamera\s*vision\b", r"\bwebcam\s*vision\b"]),
+
     # ── Screen analysis ──────────────────────────────────────────────────────
     ("analyze_screen", [r"what('s| is) on\s*(my|the)?\s*screen", r"analyze.*screen",
                         r"describe.*screen", r"screen.*kya hai", r"read my screen",
@@ -541,7 +548,13 @@ def _classify_single(text: str, raw: str) -> dict:
         plan = [{"type": "file_operation", "action": "delete_file", "value": fname,
                  "requires_confirm": True}]
 
-    # ── New: Screen analysis ─────────────────────────────────────────────────
+    # ── Camera / Screen analysis ─────────────────────────────────────────────
+    elif intent == "camera_preview":
+        plan = [{"type": "vision", "action": "camera_preview", "value": raw}]
+
+    elif intent == "camera_vision":
+        plan = [{"type": "vision", "action": "camera_vision", "value": raw}]
+
     elif intent == "analyze_screen":
         plan = [{"type": "vision", "action": "analyze_screen", "value": raw}]
 

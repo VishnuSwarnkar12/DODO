@@ -153,8 +153,12 @@ def detect_from_screenshot(img_b64: str, conf: float = 0.40) -> str:
 def _capture_camera_frame():
     """Grab a high-resolution frame from the camera with sensor warmup."""
     try:
+        import sys
         import cv2
-        cap = cv2.VideoCapture(0)
+        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(0)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             logger.warning("Cannot open default camera")
             return None

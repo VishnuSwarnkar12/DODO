@@ -378,16 +378,26 @@ def execute(result: dict, confirm_callback=None) -> str:
                         else:
                             responses.append(f"Couldn't find information about '{value}'.")
 
-            # ── Vision / screen analysis ─────────────────────────────────────
+            # ── Vision / camera & screen analysis ────────────────────────────
             elif step_type == "vision":
-                if action == "analyze_screen":
+                if action == "camera_vision":
                     try:
-                        path = sys_ctrl.take_screenshot()
-                        responses.append(f"Screenshot saved to {path}. "
-                                        f"Vision analysis isn't available right now, "
-                                        f"but I captured your screen.")
+                        import skills.webcam_vision as wv
+                        responses.append(wv.analyze_webcam(value or "What do you see through the camera?"))
                     except Exception as e:
-                        responses.append(f"Couldn't take screenshot: {e}")
+                        responses.append(f"Couldn't analyze camera feed: {e}")
+                elif action == "camera_preview":
+                    try:
+                        import skills.webcam_vision as wv
+                        responses.append(wv.start_camera_preview())
+                    except Exception as e:
+                        responses.append(f"Couldn't start camera preview: {e}")
+                elif action == "analyze_screen":
+                    try:
+                        import skills.screen_monitor as sm
+                        responses.append(sm.analyze_screen(value or "What do you see on the screen?"))
+                    except Exception as e:
+                        responses.append(f"Couldn't analyze screen: {e}")
 
             # ── Memory ───────────────────────────────────────────────────────
             elif step_type == "memory":

@@ -54,7 +54,7 @@ _LOCAL_INTENTS = {
     "play_music", "stop_music",
     "self_update", "update_history", "push_update",
     "email",
-    "analyze_screen",
+    "analyze_screen", "camera_vision", "camera_preview",
     "weather",
     "web_search", "search_news", "stackoverflow", "wikipedia",
     "github_trending", "pypi_info", "summarize",

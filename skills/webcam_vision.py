@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import sys
 import threading
 import time
 from typing import Optional, Tuple
@@ -30,10 +31,20 @@ _preview_thread: Optional[threading.Thread] = None
 _preview_stop = threading.Event()
 
 
+def _open_camera(device_index: int = 0) -> cv2.VideoCapture:
+    """Open webcam using DirectShow on Windows for <1s startup instead of slow MSMF."""
+    if sys.platform == "win32":
+        cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    return cv2.VideoCapture(device_index)
+
+
 def is_camera_available(device_index: int = 0) -> bool:
     """Check if webcam is accessible."""
     try:
-        cap = cv2.VideoCapture(device_index)
+        cap = _open_camera(device_index)
         if not cap.isOpened():
             return False
         ret, _ = cap.read()
@@ -46,7 +57,7 @@ def is_camera_available(device_index: int = 0) -> bool:
 def capture_webcam_frame(device_index: int = 0) -> Optional[Image.Image]:
     """Capture a high-definition frame from the webcam with sensor warmup."""
     try:
-        cap = cv2.VideoCapture(device_index)
+        cap = _open_camera(device_index)
         if not cap.isOpened():
             logger.warning("Could not open webcam device %s", device_index)
             return None
@@ -103,29 +114,30 @@ def analyze_webcam(question: str = "What do you see through the camera?") -> str
     except Exception as e:
         yolo_summary = f"(Local detection error: {e})"
 
-    # Tier 2: Try Vision LLMs (NVIDIA Llama-3.2-Vision > Gemini Vision)
+    # Tier 2: Try Vision LLMs (Gemini Vision > NVIDIA Vision, skipping EOL models)
     cfg = load_config()
     from openai import OpenAI
 
-    # Candidate vision endpoints in priority order
     vision_candidates = []
 
-    # Priority 1: NVIDIA Meta Llama-3.2-11b Vision (high throughput, no 20-req quota, fast)
-    nvidia_key = cfg.get("nvidia_api_key", "")
-    if nvidia_key:
-        vision_candidates.append({
-            "name": "NVIDIA Vision",
-            "client": OpenAI(api_key=nvidia_key, base_url="https://integrate.api.nvidia.com/v1"),
-            "model": cfg.get("nvidia_model", "meta/llama-3.2-11b-vision-instruct"),
-        })
-
-    # Priority 2: Google Gemini 3.8 Flash Vision
+    # Priority 1: Google Gemini Vision
     gemini_key = cfg.get("gemini_api_key", "")
     if gemini_key:
+        gemini_model = cfg.get("gemini_model", "gemini-2.0-flash")
         vision_candidates.append({
             "name": "Gemini Vision",
             "client": OpenAI(api_key=gemini_key, base_url="https://generativelanguage.googleapis.com/v1beta/openai/"),
-            "model": cfg.get("gemini_model", "gemini-3.8-flash"),
+            "model": gemini_model,
+        })
+
+    # Priority 2: NVIDIA Vision (skip EOL llama-3.2-11b-vision-instruct)
+    nvidia_key = cfg.get("nvidia_api_key", "")
+    nvidia_model = cfg.get("nvidia_model", "")
+    if nvidia_key and nvidia_model and "llama-3.2-11b-vision-instruct" not in nvidia_model:
+        vision_candidates.append({
+            "name": "NVIDIA Vision",
+            "client": OpenAI(api_key=nvidia_key, base_url="https://integrate.api.nvidia.com/v1"),
+            "model": nvidia_model,
         })
 
     prompt_text = (
@@ -183,7 +195,7 @@ def start_camera_preview(device_index: int = 0) -> str:
         except Exception:
             model = None
 
-        cap = cv2.VideoCapture(device_index)
+        cap = _open_camera(device_index)
         if not cap.isOpened():
             logger.error("Failed to open camera for preview.")
             return
