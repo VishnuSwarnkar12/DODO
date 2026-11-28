@@ -963,6 +963,21 @@ TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_image",
+            "description": "Analyze an image file or attachment using AI vision. Use when user attaches or mentions an image, photo, screenshot, or asks 'what is in this image', 'describe this picture', 'read this'. Requires a vision-capable model.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "image_path": {"type": "string", "description": "Absolute path to the image file"},
+                    "question":   {"type": "string", "description": "What to find or analyze in the image (default: describe it)"}
+                },
+                "required": ["image_path"]
+            }
+        }
+    },
 ]
 
 
@@ -1520,10 +1535,145 @@ def _execute_tool(name: str, args: dict) -> str:
             import skills.self_updater as su
             return su.list_own_files()
 
+        elif name == "analyze_image":
+            return vision_query(
+                args["image_path"],
+                args.get("question", "Describe this image in detail.")
+            )
+
         return f"Unknown tool: {name}"
 
     except Exception as e:
         return f"Tool error ({name}): {str(e)[:150]}"
+
+
+# ── Vision query ──────────────────────────────────────────────────────────────
+
+def vision_query(image_path_or_b64: str, question: str = "Describe this image in detail.") -> str:
+    """
+    Send an image to the best available vision-capable model and return the answer.
+    Accepts a file path or a base64 data URI string.
+    """
+    import base64, mimetypes
+    from core.model_manager import get_vision_client_and_model
+
+    client, model = get_vision_client_and_model()
+    if not client or not model:
+        return (
+            "⚠️ No vision-capable model found.\n"
+            "Add a Gemini API key (gemini-flash-lite-latest supports vision) or "
+            "an OpenAI key (gpt-4o) in Settings → AI Keys, then click 'Test & Discover'."
+        )
+
+    # Build image content
+    if image_path_or_b64.startswith("data:"):
+        # Already a data URI
+        image_content = {"type": "image_url", "image_url": {"url": image_path_or_b64}}
+    else:
+        # File path → encode to base64
+        path = image_path_or_b64
+        if not os.path.exists(path):
+            return f"⚠️ Image file not found: {path}"
+        mime, _ = mimetypes.guess_type(path)
+        mime = mime or "image/jpeg"
+        with open(path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        image_content = {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"}
+        }
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{
+                "role": "user",
+                "content": [
+                    image_content,
+                    {"type": "text", "text": question}
+                ]
+            }],
+            max_tokens=1024,
+            temperature=0.3,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        return f"Vision analysis failed: {str(e)[:200]}"
+
+
+# ── File attachment entry point ───────────────────────────────────────────────
+
+def process_with_attachment(user_message: str, file_path: str) -> str:
+    """
+    Process a user message that includes a file attachment (PDF, image, docx, text, etc.).
+    Automatically routes to vision_query for images if a vision model is available,
+    or extracts text and passes it as context for other file types.
+    """
+    global _history
+    _ensure_init()
+    log_command(f"[attachment] {os.path.basename(file_path)}: {user_message}", "agent")
+
+    try:
+        import skills.file_reader as fr
+        from core.model_manager import active_model_has_capability
+
+        file_data = fr.read_file_for_ai(file_path)
+        icon = fr.get_file_icon(file_path)
+
+        if file_data.get("error"):
+            return f"❌ Could not read file: {file_data['error']}"
+
+        ftype = file_data.get("type", "text")
+        fname = file_data.get("filename", os.path.basename(file_path))
+
+        if ftype == "image":
+            # Route to vision model
+            q = user_message.strip() or "Describe this image in detail."
+            vision_result = vision_query(file_path, q)
+            # Save to history and return
+            reply = f"{icon} **{fname}**\n\n{vision_result}"
+            _history.append({"role": "user",    "content": f"[Image: {fname}] {user_message}"})
+            _history.append({"role": "assistant","content": reply})
+            if len(_history) > _MAX_HISTORY:
+                _history = _history[-_MAX_HISTORY:]
+            save_chat_history(_history)
+            return reply
+
+        # For text/PDF/DOCX: build augmented message with file content as context
+        has_vision = active_model_has_capability("vision")
+        messages = fr.prepare_messages_with_file(user_message, file_path, has_vision)
+
+        # Run through the full agent loop with pre-built messages
+        from core.model_manager import get_client_and_model as _gcam, on_model_failure
+        client, model = _gcam()
+        if not client or not model:
+            return "⚠️ No working AI model found. Check your API keys in Settings."
+
+        name = get_user_name()
+        facts = get_facts_string()
+        system = _SYSTEM_PROMPT.format(name=name, facts=facts)
+        # Inject system prompt at front
+        messages = [{"role": "system", "content": system}] + messages
+
+        resp = _llm_call(client, model=model, messages=messages,
+                         tools=TOOLS_CORE, tool_choice="auto",
+                         temperature=0.5, max_tokens=2048)
+        reply = (resp.choices[0].message.content or "").strip() or "Done."
+
+        prefix = f"{icon} *{fname}*\n\n"
+        full_reply = prefix + reply
+
+        _history.append({"role": "user",    "content": f"[File: {fname}] {user_message}"})
+        _history.append({"role": "assistant","content": full_reply})
+        if len(_history) > _MAX_HISTORY:
+            _history = _history[-_MAX_HISTORY:]
+        save_chat_history(_history)
+        return full_reply
+
+    except Exception as e:
+        # Fallback: just prepend the filename to a normal message
+        fallback_msg = f"[User attached file: {os.path.basename(file_path)}]\n{user_message}"
+        return process(fallback_msg)
 
 
 # ── Agent state ───────────────────────────────────────────────────────────────

@@ -10,7 +10,7 @@ Layout:
   │  ◇   │    Chat / Home / Memory content  │
   │  ⚙   │                                  │
   │      │──────────────────────────────────│
-  │  ●   │  [ Ask DODO anything... ] [➤][🎤]│
+  │  ●   │  [📎][ Ask DODO anything... ][➤][🎤]│
   └──────┴──────────────────────────────────┘
 """
 
@@ -20,7 +20,8 @@ import time
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
+from typing import Optional
 import customtkinter as ctk
 from PIL import Image, ImageDraw
 import pystray
@@ -71,6 +72,15 @@ class ControlPanel(ctk.CTk):
         self._config       = load_config()
         self.user_name     = get_user_name()
         hotkey             = self._config.get("hotkey", "ctrl+alt+d")
+
+        # ── Attachment state ───────────────────────────────────────────────────
+        self._pending_attachment: Optional[str] = None
+        self._attachment_frame: Optional[ctk.CTkFrame] = None
+
+        # ── Model switcher state ───────────────────────────────────────────────
+        self._model_btn: Optional[ctk.CTkButton] = None
+        self._model_panel: Optional[ctk.CTkToplevel] = None
+        self._current_model_id: Optional[str] = None
 
         # ── Window ────────────────────────────────────────────────────────────
         self.title("DODO")
@@ -153,6 +163,8 @@ class ControlPanel(ctk.CTk):
         self._chat_scroll = self._log_scroll = None
         self._orb = self._hero_status = self._header_status = None
         self._input_box = self._mic_btn = None
+        self._attachment_frame = None
+        self._model_btn = None
 
     def _show_view(self, view: str):
         self._active_view = view
@@ -183,25 +195,261 @@ class ControlPanel(ctk.CTk):
             hdr, text="● Online", font=ctk.CTkFont("Segoe UI", 11), text_color=ACCENT
         )
         self._header_status.pack(side="left")
-        # Model selector
-        models = ["Gemini 3.8 Flash", "Groq GPT-OSS-120B", "NVIDIA Kimi K3"]
-        _provider_display = {"nvidia": "NVIDIA Kimi K3", "gemini": "Gemini 3.8 Flash"}
-        current = _provider_display.get(self._config.get("ai_provider"), "Groq GPT-OSS-120B")
-        sel = ctk.CTkOptionMenu(
-            hdr, values=models, fg_color=SURFACE_ALT, button_color=SURFACE_ALT,
-            button_hover_color="#253040", dropdown_fg_color=SURFACE,
+
+        # ── Model switcher button ──────────────────────────────────────────────
+        model_label = self._get_current_model_label()
+        self._model_btn = ctk.CTkButton(
+            hdr,
+            text=f"⬡ {model_label} ▾",
+            width=180, height=30, corner_radius=8,
+            fg_color=SURFACE_ALT, hover_color="#253040",
             text_color=TEXT, font=ctk.CTkFont("Segoe UI", 11),
-            command=self._on_model_change, width=200, height=30, corner_radius=8,
+            command=self._open_model_panel,
         )
-        sel.set(current)
-        sel.pack(side="right", padx=20)
+        self._model_btn.pack(side="right", padx=20)
+
+    def _get_current_model_label(self) -> str:
+        """Return abbreviated current model name for display."""
+        if self._current_model_id:
+            return self._abbreviate_model(self._current_model_id)
+        # Try to get from model_manager
+        try:
+            import core.model_manager as mm
+            client, model_id = mm.get_client_and_model()
+            if model_id:
+                self._current_model_id = model_id
+                return self._abbreviate_model(model_id)
+        except Exception:
+            pass
+        # Fallback to config
+        provider = self._config.get("ai_provider", "groq")
+        fallbacks = {"groq": "gpt-oss-20b", "gemini": "gemini-flash-lite", "nvidia": "kimi-k3"}
+        return fallbacks.get(provider, "gpt-oss-20b")
+
+    @staticmethod
+    def _abbreviate_model(model_id: str) -> str:
+        """Shorten a model ID for header display (strip provider prefix)."""
+        if not model_id:
+            return "unknown"
+        # e.g. "openai/gpt-oss-20b" → "gpt-oss-20b"
+        if "/" in model_id:
+            model_id = model_id.split("/")[-1]
+        # Cap length
+        if len(model_id) > 22:
+            model_id = model_id[:20] + "…"
+        return model_id
+
+    def _open_model_panel(self):
+        """Open floating model selector panel."""
+        # Close any existing panel
+        if self._model_panel and self._model_panel.winfo_exists():
+            self._model_panel.destroy()
+            self._model_panel = None
+            return
+
+        panel = ctk.CTkToplevel(self)
+        panel.title("Available Models")
+        panel.geometry("520x440")
+        panel.resizable(False, True)
+        panel.configure(fg_color=BG)
+        panel.attributes("-topmost", True)
+        self._model_panel = panel
+
+        # Position below the model button
+        try:
+            bx = self._model_btn.winfo_rootx()
+            by = self._model_btn.winfo_rooty() + self._model_btn.winfo_height() + 4
+            panel.geometry(f"+{bx}+{by}")
+        except Exception:
+            pass
+
+        # Title row
+        title_row = ctk.CTkFrame(panel, fg_color=SIDEBAR, height=44, corner_radius=0)
+        title_row.pack(fill="x")
+        title_row.pack_propagate(False)
+        ctk.CTkLabel(title_row, text="Available Models",
+                     font=ctk.CTkFont("Consolas", 13, "bold"), text_color=ACCENT
+                     ).pack(side="left", padx=16, pady=10)
+
+        refresh_btn = ctk.CTkButton(
+            title_row, text="↻ Refresh", width=80, height=28, corner_radius=6,
+            fg_color=SURFACE_ALT, hover_color=ACCENT_SOFT, text_color=ACCENT,
+            font=ctk.CTkFont("Segoe UI", 11), command=lambda: self._refresh_models(scroll_frame, status_lbl),
+        )
+        refresh_btn.pack(side="right", padx=12, pady=8)
+
+        # Status line
+        status_lbl = ctk.CTkLabel(panel, text="Loading models…",
+                                  font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED)
+        status_lbl.pack(anchor="w", padx=16, pady=(6, 2))
+
+        # Scrollable model list
+        scroll_frame = ctk.CTkScrollableFrame(panel, fg_color="transparent")
+        scroll_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        # Load models
+        self._populate_model_list(scroll_frame, status_lbl)
+
+    def _populate_model_list(self, scroll_frame: ctk.CTkScrollableFrame, status_lbl: ctk.CTkLabel):
+        """Fill the model list from model_manager."""
+        # Clear existing
+        for w in scroll_frame.winfo_children():
+            w.destroy()
+
+        try:
+            import core.model_manager as mm
+            models = mm.get_available_models()
+        except Exception as e:
+            ctk.CTkLabel(scroll_frame, text=f"⚠ Could not load models: {e}",
+                         text_color=DANGER, font=ctk.CTkFont("Segoe UI", 11)).pack(pady=20)
+            status_lbl.configure(text="Error loading models")
+            return
+
+        if not models:
+            ctk.CTkLabel(scroll_frame, text="No models found. Add API keys in Settings.",
+                         text_color=MUTED, font=ctk.CTkFont("Segoe UI", 12)).pack(pady=30)
+            status_lbl.configure(text="0 models found")
+            return
+
+        # Count providers
+        providers = set(m.get("provider", "unknown") for m in models)
+        status_lbl.configure(text=f"{len(models)} models across {len(providers)} provider(s)")
+
+        # Get active model
+        active_id = self._current_model_id
+        try:
+            import core.model_manager as mm
+            _, active_id_live = mm.get_client_and_model()
+            if active_id_live:
+                active_id = active_id_live
+        except Exception:
+            pass
+
+        for model in models:
+            mid   = model.get("id", "")
+            prov  = model.get("provider", "?").upper()
+            caps  = model.get("capabilities", [])
+            lat   = model.get("latency_ms")
+            is_active = (mid == active_id)
+
+            row = ctk.CTkFrame(
+                scroll_frame,
+                fg_color=ACCENT_SOFT if is_active else SURFACE,
+                corner_radius=8,
+            )
+            row.pack(fill="x", pady=3, padx=2)
+
+            inner = ctk.CTkFrame(row, fg_color="transparent")
+            inner.pack(fill="x", padx=12, pady=8)
+
+            # Active indicator
+            if is_active:
+                ctk.CTkLabel(inner, text="●", text_color=ACCENT,
+                             font=ctk.CTkFont("Segoe UI", 10)).pack(side="left", padx=(0, 4))
+
+            # Provider badge
+            badge = ctk.CTkLabel(
+                inner, text=prov, width=56, height=20, corner_radius=4,
+                fg_color=SURFACE_ALT, text_color=ACCENT,
+                font=ctk.CTkFont("Segoe UI", 9, "bold"),
+            )
+            badge.pack(side="left", padx=(0, 8))
+
+            # Model name
+            name_lbl = ctk.CTkLabel(
+                inner,
+                text=self._abbreviate_model(mid),
+                font=ctk.CTkFont("Segoe UI", 12, "bold" if is_active else "normal"),
+                text_color=ACCENT if is_active else TEXT,
+                anchor="w",
+            )
+            name_lbl.pack(side="left", fill="x", expand=True)
+
+            # Capability icons
+            cap_icons = []
+            if "vision" in caps:  cap_icons.append("👁️")
+            if "tools"  in caps:  cap_icons.append("🔧")
+            if "fast"   in caps:  cap_icons.append("⚡")
+            if "smart"  in caps:  cap_icons.append("🧠")
+            if cap_icons:
+                ctk.CTkLabel(inner, text=" ".join(cap_icons),
+                             font=ctk.CTkFont("Segoe UI", 11), text_color=TEXT
+                             ).pack(side="left", padx=6)
+
+            # Latency
+            if lat is not None:
+                lat_text = f"{lat/1000:.1f}s" if lat >= 1000 else f"{lat}ms"
+                ctk.CTkLabel(inner, text=lat_text, width=46,
+                             font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED
+                             ).pack(side="left", padx=4)
+
+            # Click to select
+            def _select(model_id=mid):
+                self._switch_model(model_id)
+
+            row.bind("<Button-1>", lambda e, fn=_select: fn())
+            inner.bind("<Button-1>", lambda e, fn=_select: fn())
+            name_lbl.bind("<Button-1>", lambda e, fn=_select: fn())
+
+    def _refresh_models(self, scroll_frame: ctk.CTkScrollableFrame, status_lbl: ctk.CTkLabel):
+        """Call discover_all_async and refresh the list when done."""
+        status_lbl.configure(text="⟳ Discovering models…", text_color=ACCENT)
+        try:
+            import core.model_manager as mm
+            def _done(models):
+                self.after(0, lambda: self._populate_model_list(scroll_frame, status_lbl))
+            mm.discover_all_async(_done)
+        except Exception as e:
+            status_lbl.configure(text=f"Error: {e}", text_color=DANGER)
+
+    def _switch_model(self, model_id: str):
+        """Switch active model and close panel."""
+        try:
+            import core.model_manager as mm
+            mm.switch_model(model_id)
+        except Exception as e:
+            print(f"[DODO] switch_model error: {e}")
+        self._current_model_id = model_id
+        # Update header button label
+        try:
+            if self._model_btn and self._model_btn.winfo_exists():
+                self._model_btn.configure(text=f"⬡ {self._abbreviate_model(model_id)} ▾")
+        except Exception:
+            pass
+        # Close panel
+        try:
+            if self._model_panel and self._model_panel.winfo_exists():
+                self._model_panel.destroy()
+                self._model_panel = None
+        except Exception:
+            pass
 
     def _build_input_bar(self, parent):
-        bar = ctk.CTkFrame(parent, fg_color=SIDEBAR, height=64, corner_radius=0)
-        bar.pack(side="bottom", fill="x")
+        """Build the bottom input bar with attachment chip support."""
+        bar_container = ctk.CTkFrame(parent, fg_color=SIDEBAR, corner_radius=0)
+        bar_container.pack(side="bottom", fill="x")
+
+        # ── Attachment chip row (hidden by default) ───────────────────────────
+        self._attachment_frame = ctk.CTkFrame(
+            bar_container, fg_color="transparent", height=32
+        )
+        # Don't pack it yet — shown when file selected
+
+        # ── Input row ─────────────────────────────────────────────────────────
+        bar = ctk.CTkFrame(bar_container, fg_color="transparent", height=64)
+        bar.pack(fill="x")
         bar.pack_propagate(False)
         inner = ctk.CTkFrame(bar, fg_color="transparent")
         inner.pack(fill="x", padx=16, pady=10)
+
+        # 📎 Attachment button (leftmost)
+        attach_btn = ctk.CTkButton(
+            inner, text="📎", width=40, height=40, corner_radius=20,
+            fg_color=SURFACE_ALT, hover_color=ACCENT_SOFT,
+            text_color=ACCENT, font=ctk.CTkFont("Segoe UI", 16),
+            command=self._on_attach_click,
+        )
+        attach_btn.pack(side="left", padx=(0, 6))
 
         self._input_box = ctk.CTkTextbox(
             inner, height=40, width=200,
@@ -244,6 +492,75 @@ class ControlPanel(ctk.CTk):
             command=self._show_screenshot_hud,
         )
         self._ss_btn.pack(side="left")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # FILE ATTACHMENT
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def _on_attach_click(self):
+        """Open file dialog to pick an attachment."""
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Attach a file",
+            filetypes=[
+                ("All supported", "*.pdf *.docx *.txt *.md *.py *.js *.csv *.json *.xml *.html *.jpg *.jpeg *.png *.gif *.webp *.bmp"),
+                ("PDF files",     "*.pdf"),
+                ("Word documents","*.docx"),
+                ("Images",        "*.jpg *.jpeg *.png *.gif *.webp *.bmp"),
+                ("Text files",    "*.txt *.md *.py *.js *.csv *.json *.xml *.html"),
+                ("All files",     "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self._pending_attachment = path
+        self._show_attachment_chip(path)
+
+    def _show_attachment_chip(self, path: str):
+        """Display a teal chip above the input box showing the selected file."""
+        if not self._attachment_frame:
+            return
+        # Clear old chip content
+        for w in self._attachment_frame.winfo_children():
+            w.destroy()
+
+        filename = os.path.basename(path)
+        # Determine icon
+        try:
+            import skills.file_reader as fr
+            icon = fr.get_file_icon(path)
+        except Exception:
+            icon = "📎"
+
+        chip = ctk.CTkFrame(
+            self._attachment_frame,
+            fg_color=ACCENT_SOFT, corner_radius=8,
+            border_color=ACCENT, border_width=1,
+        )
+        chip.pack(side="left", padx=(16, 0), pady=4)
+
+        ctk.CTkLabel(
+            chip, text=f"{icon} {filename}",
+            font=ctk.CTkFont("Segoe UI", 11), text_color=ACCENT,
+        ).pack(side="left", padx=(10, 4), pady=4)
+
+        ctk.CTkButton(
+            chip, text="✕", width=20, height=20, corner_radius=10,
+            fg_color="transparent", hover_color=DANGER,
+            text_color=MUTED, font=ctk.CTkFont("Segoe UI", 10, "bold"),
+            command=self._clear_attachment,
+        ).pack(side="left", padx=(0, 6), pady=4)
+
+        # Show the chip row
+        self._attachment_frame.pack(fill="x", before=self._attachment_frame.master.winfo_children()[-1])
+
+    def _clear_attachment(self):
+        """Remove the pending attachment."""
+        self._pending_attachment = None
+        if self._attachment_frame:
+            self._attachment_frame.pack_forget()
+            for w in self._attachment_frame.winfo_children():
+                w.destroy()
 
     # ══════════════════════════════════════════════════════════════════════════
     # HOME VIEW — orb + greeting + quick actions
@@ -716,12 +1033,140 @@ class ControlPanel(ctk.CTk):
                      font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED
                      ).pack(anchor="w", padx=18, pady=(2, 8))
 
+        # ── AI Keys section ───────────────────────────────────────────────────
+        self._build_ai_keys_section(body)
+
         # Save
         ctk.CTkButton(
             body, text="Save settings", width=160, height=38, corner_radius=10,
             fg_color=ACCENT, hover_color="#00b894", text_color=BG,
             font=ctk.CTkFont("Segoe UI", 12, "bold"), command=self._save_settings,
         ).pack(anchor="w", pady=(4, 20))
+
+    def _build_ai_keys_section(self, body: ctk.CTkScrollableFrame):
+        """Build the AI Keys card in Settings — extra API keys + discover."""
+        keys_card = ctk.CTkFrame(body, fg_color=SURFACE, corner_radius=14)
+        keys_card.pack(fill="x", pady=(0, 14))
+
+        ctk.CTkLabel(keys_card, text="AI KEYS", font=ctk.CTkFont("Consolas", 10, "bold"),
+                     text_color=MUTED).pack(anchor="w", padx=18, pady=(14, 4))
+        ctk.CTkLabel(keys_card, text="Add more providers to unlock additional models.",
+                     font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED
+                     ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        # Key fields
+        self._s_openai    = self._settings_entry(keys_card, "OpenAI API key",
+                                                  self._config.get("openai_api_key", ""), show="•")
+        self._s_anthropic = self._settings_entry(keys_card, "Anthropic API key",
+                                                  self._config.get("anthropic_api_key", ""), show="•")
+        # (Groq, Gemini, NVIDIA already above in AI Model card — just show refs here)
+
+        # ── Custom endpoint expander ──────────────────────────────────────────
+        self._custom_ep_visible = False
+        self._custom_ep_frame = ctk.CTkFrame(keys_card, fg_color="transparent")
+
+        add_ep_btn = ctk.CTkButton(
+            keys_card, text="＋ Add Custom Endpoint", width=180, height=30, corner_radius=8,
+            fg_color=SURFACE_ALT, hover_color=ACCENT_SOFT, text_color=ACCENT,
+            font=ctk.CTkFont("Segoe UI", 11),
+            command=lambda: self._toggle_custom_endpoint(self._custom_ep_frame, keys_card),
+        )
+        add_ep_btn.pack(anchor="w", padx=18, pady=(4, 0))
+
+        # Custom endpoint fields (initially hidden)
+        self._s_ep_name   = None
+        self._s_ep_url    = None
+        self._s_ep_key    = None
+
+        # ── Discover & status ─────────────────────────────────────────────────
+        disc_row = ctk.CTkFrame(keys_card, fg_color="transparent")
+        disc_row.pack(fill="x", padx=18, pady=(12, 6))
+
+        self._discover_status = ctk.CTkLabel(
+            disc_row, text="", font=ctk.CTkFont("Segoe UI", 11), text_color=ACCENT
+        )
+        self._discover_status.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkButton(
+            disc_row, text="🔍 Test & Discover Models", width=200, height=34, corner_radius=8,
+            fg_color=ACCENT, hover_color="#00b894", text_color=BG,
+            font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            command=self._on_discover_models,
+        ).pack(side="right")
+
+        # Save AI keys button
+        ctk.CTkButton(
+            keys_card, text="💾 Save API Keys", width=140, height=32, corner_radius=8,
+            fg_color=SURFACE_ALT, hover_color=ACCENT_SOFT, text_color=ACCENT,
+            font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            command=self._save_ai_keys,
+        ).pack(anchor="w", padx=18, pady=(2, 14))
+
+    def _toggle_custom_endpoint(self, frame: ctk.CTkFrame, parent: ctk.CTkFrame):
+        """Show/hide the custom endpoint fields."""
+        self._custom_ep_visible = not self._custom_ep_visible
+        if self._custom_ep_visible:
+            frame.pack(fill="x", padx=18, pady=(4, 0))
+            self._s_ep_name = self._settings_entry(frame, "Name",     "")
+            self._s_ep_url  = self._settings_entry(frame, "Base URL", "https://")
+            self._s_ep_key  = self._settings_entry(frame, "API Key",  "", show="•")
+        else:
+            frame.pack_forget()
+            for w in frame.winfo_children():
+                w.destroy()
+            self._s_ep_name = self._s_ep_url = self._s_ep_key = None
+
+    def _save_ai_keys(self):
+        """Save OpenAI + Anthropic + custom endpoint keys to config."""
+        openai_key    = self._s_openai.get().strip()    if self._s_openai    else ""
+        anthropic_key = self._s_anthropic.get().strip() if self._s_anthropic else ""
+
+        if openai_key:
+            self._config["openai_api_key"] = openai_key
+        if anthropic_key:
+            self._config["anthropic_api_key"] = anthropic_key
+
+        # Custom endpoint
+        if self._custom_ep_visible and self._s_ep_name and self._s_ep_url and self._s_ep_key:
+            ep_name = self._s_ep_name.get().strip()
+            ep_url  = self._s_ep_url.get().strip()
+            ep_key  = self._s_ep_key.get().strip()
+            if ep_name and ep_url and ep_key:
+                extra = self._config.get("extra_keys", [])
+                # Replace if name exists
+                extra = [e for e in extra if e.get("name") != ep_name]
+                extra.append({"name": ep_name, "base_url": ep_url, "api_key": ep_key})
+                self._config["extra_keys"] = extra
+
+        self._save_config_file()
+        if hasattr(self, "_discover_status") and self._discover_status:
+            self._discover_status.configure(text="✅ Keys saved!", text_color=ACCENT)
+            self.after(2500, lambda: self._discover_status.configure(text=""))
+
+    def _on_discover_models(self):
+        """Trigger model discovery and display results in the status label."""
+        if hasattr(self, "_discover_status") and self._discover_status:
+            self._discover_status.configure(text="⟳ Discovering…", text_color=ACCENT)
+
+        # Save current keys first so discovery can use them
+        self._save_ai_keys()
+
+        def _done(models):
+            if not models:
+                msg = "No models found — check your API keys."
+                color = DANGER
+            else:
+                providers = set(m.get("provider", "?") for m in models)
+                msg = f"✅ {len(models)} models found across {len(providers)} provider(s)"
+                color = ACCENT
+            self.after(0, lambda: self._discover_status.configure(text=msg, text_color=color))
+
+        try:
+            import core.model_manager as mm
+            mm.discover_all_async(_done)
+        except Exception as e:
+            if hasattr(self, "_discover_status") and self._discover_status:
+                self._discover_status.configure(text=f"Error: {e}", text_color=DANGER)
 
     def _settings_entry(self, parent, label: str, value: str, show=None):
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -809,9 +1254,60 @@ class ControlPanel(ctk.CTk):
         if self._input_box is None:
             return "break"
         text = self._input_box.get("1.0", "end-1c").strip()
-        if text:
-            self._input_box.delete("1.0", "end")
+        if not text and not self._pending_attachment:
+            return "break"
+
+        self._input_box.delete("1.0", "end")
+
+        # Handle attachment
+        if self._pending_attachment:
+            attachment_path = self._pending_attachment
+            self._clear_attachment()
+
+            def _process_with_attachment():
+                try:
+                    import skills.file_reader as fr
+                    file_data = fr.read_file_for_ai(attachment_path)
+
+                    # Determine if model has vision
+                    model_has_vision = False
+                    try:
+                        import core.model_manager as mm
+                        _, mid = mm.get_client_and_model()
+                        models = mm.get_available_models()
+                        for m in models:
+                            if m.get("id") == mid:
+                                model_has_vision = "vision" in m.get("capabilities", [])
+                                break
+                    except Exception:
+                        pass
+
+                    messages = fr.prepare_messages_with_file(
+                        text or "(Please analyze this file)",
+                        attachment_path,
+                        model_has_vision,
+                    )
+                    # Put a special dict in queue so agent can handle it
+                    self.command_queue.put({
+                        "__type__": "file_message",
+                        "text": text or f"[File: {os.path.basename(attachment_path)}]",
+                        "messages": messages,
+                        "file_data": file_data,
+                    })
+                except Exception as e:
+                    # Fallback: just send with file note prepended
+                    fallback = f"[Attached: {os.path.basename(attachment_path)}]\n{text}" if text else f"[Attached: {os.path.basename(attachment_path)}]"
+                    self.command_queue.put(fallback)
+
+            threading.Thread(target=_process_with_attachment, daemon=True).start()
+
+            # Show attachment in chat immediately
+            fname = os.path.basename(attachment_path)
+            display_text = f"📎 {fname}" + (f"\n{text}" if text else "")
+            self.add_chat(display_text, "user")
+        else:
             self.command_queue.put(text)
+
         return "break"
 
     def _on_enter_key(self, event=None):
@@ -885,6 +1381,17 @@ class ControlPanel(ctk.CTk):
             self._config["groq_api_key"] = rk
         if nk:
             self._config["nvidia_api_key"] = nk
+
+        # Save additional keys if visible
+        if hasattr(self, "_s_openai") and self._s_openai:
+            ok = self._s_openai.get().strip()
+            if ok:
+                self._config["openai_api_key"] = ok
+        if hasattr(self, "_s_anthropic") and self._s_anthropic:
+            ak = self._s_anthropic.get().strip()
+            if ak:
+                self._config["anthropic_api_key"] = ak
+
         self._save_config_file()
         self.user_name = self._config["user_name"]
         try:
