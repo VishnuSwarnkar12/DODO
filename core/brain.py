@@ -114,10 +114,21 @@ INTENT_PATTERNS = [
     ("restart",        [r"\brestart\b", r"reboot"]),
     ("sleep",          [r"\bsleep\s*(mode)?\b", r"hibernate"]),
 
-    # ── Camera / Webcam vision ───────────────────────────────────────────────
-    ("camera_preview", [r"(?:open|start|show)\s*(?:the|my)?\s*camera\s*(?:preview|feed|window)",
-                        r"\blive\s*camera\b", r"\bcamera\s*preview\b"]),
-    ("camera_vision",  [r"look\s+through\s*(?:my|the)?\s*camera",
+    # ── Camera / Webcam vision / Object Recognition ─────────────────────────
+    ("camera_preview_stop", [r"(?:close|stop|exit|end|turn\s*off)\s*(?:the|my)?\s*(?:camera|webcam)\s*(?:preview|feed|window)?",
+                             r"\bstop\s*(?:live\s*)?camera\b"]),
+    ("camera_preview", [r"(?:open|start|show)\s*(?:the|my)?\s*camera(?:\s*(?:preview|feed|window))?\b",
+                        r"\blive\s*camera\b", r"\bcamera\s*preview\b",
+                        r"(?:start|open|show)\s+(?:real.?time\s+)?object\s+(?:detection|recognition|tracker)"]),
+    ("object_detection", [r"\b(?:recognize|recognise|detect|identify|scan)\s+(?:all\s+|the\s+)?objects?\b",
+                          r"\bobject\s*(?:detection|recognition|scanner)\b",
+                          r"\bwhat\s+objects?\s+(?:are|do\s+you\s+see|is\s+this|are\s+here)\b",
+                          r"\bscan\s*(?:the|my)?\s*(?:room|table|desk|camera|surroundings)\b"]),
+    ("face_expression", [r"\b(?:check|analyze|analyse|detect|read)\s*(?:my|the)?\s*(?:face|expression|emotion|mood)\b",
+                         r"\b(?:how\s+do\s+i\s+look|am\s+i\s+smiling)\b"]),
+    ("camera_vision",  [r"look\s+through\s*(?:my|the)?\s*(?:camera|webcam)",
+                        r"what\s+(?:am\s+i\s+holding|is\s+in\s+my\s+hand|do\s+you\s+see\s+(?:in|through|around))",
+                        r"\b(?:look\s+at\s+me|what\s+do\s+you\s+see)\b",
                         r"(?:what(?:'s| is)\s+(?:in|on)|check|analyze|describe|use)\s*(?:my|the)?\s*(?:camera|webcam)",
                         r"\bcamera\s*vision\b", r"\bwebcam\s*vision\b"]),
 
@@ -549,8 +560,17 @@ def _classify_single(text: str, raw: str) -> dict:
                  "requires_confirm": True}]
 
     # ── Camera / Screen analysis ─────────────────────────────────────────────
+    elif intent == "camera_preview_stop":
+        plan = [{"type": "vision", "action": "camera_preview_stop", "value": None}]
+
     elif intent == "camera_preview":
         plan = [{"type": "vision", "action": "camera_preview", "value": raw}]
+
+    elif intent == "object_detection":
+        plan = [{"type": "vision", "action": "object_detection", "value": raw}]
+
+    elif intent == "face_expression":
+        plan = [{"type": "vision", "action": "face_expression", "value": None}]
 
     elif intent == "camera_vision":
         plan = [{"type": "vision", "action": "camera_vision", "value": raw}]

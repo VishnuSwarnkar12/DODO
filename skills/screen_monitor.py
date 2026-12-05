@@ -96,26 +96,15 @@ def _cleanup_temp():
 # ── Vision Analysis ───────────────────────────────────────────────────────────
 
 def _get_vision_client():
-    """Create an OpenAI client pointed at Groq for vision calls."""
-    from openai import OpenAI
-    cfg = load_config()
-    # Gemini is the primary vision provider (3.8 Flash supports images, fast & free)
-    gemini_key = cfg.get("gemini_api_key", "")
-    if gemini_key:
-        return OpenAI(api_key=gemini_key,
-                      base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
-    # NVIDIA fallback (Kimi K3 supports images but has cold start issues)
-    nvidia_key = cfg.get("nvidia_api_key", "")
-    if nvidia_key:
-        return OpenAI(api_key=nvidia_key,
-                      base_url="https://integrate.api.nvidia.com/v1")
-    # Last resort: whatever is configured
-    provider = cfg.get("ai_provider", "groq")
-    key = cfg.get("groq_api_key", "")
-    base_url = cfg.get("openai_base_url", "https://api.groq.com/openai/v1")
-    if not key:
-        raise RuntimeError("No API key configured for vision.")
-    return OpenAI(api_key=key, base_url=base_url)
+    """Return a working OpenAI client + model via model_manager (vision preferred)."""
+    from core.model_manager import get_vision_client_and_model, get_client_and_model
+    client, _ = get_vision_client_and_model()
+    if client is not None:
+        return client
+    client, _ = get_client_and_model()
+    if client is None:
+        raise RuntimeError("No API key configured for screen analysis.")
+    return client
 
 
 def analyze_screen(question: str = "What do you see on the screen?") -> str:
@@ -151,15 +140,10 @@ def analyze_screen(question: str = "What do you see on the screen?") -> str:
         syntax_result = check_syntax(filepath)
 
         try:
-            client = _get_vision_client()
-            # Use the configured text model for code analysis
-            provider = cfg.get("ai_provider", "groq")
-            if provider == "nvidia":
-                model = cfg.get("nvidia_model", "moonshotai/kimi-k3")
-            elif provider == "gemini":
-                model = cfg.get("gemini_model", "gemini-3.8-flash")
-            else:
-                model = cfg.get("groq_model", "openai/gpt-oss-120b")
+            from core.model_manager import get_client_and_model
+            client, model = get_client_and_model()
+            if not client or not model:
+                return "⚠️ No active AI model available to analyze the file."
 
             response = client.chat.completions.create(
                 model=model,
@@ -211,39 +195,45 @@ def analyze_screen(question: str = "What do you see on the screen?") -> str:
         except Exception:
             mime = "image/png"  # fallback to raw screenshot
 
-        vision_client = _get_vision_client()
+        from core.model_manager import get_all_vision_candidates
+        candidates = get_all_vision_candidates()
+        if not candidates:
+            _cleanup_temp()
+            return (
+                "⚠️ No vision-capable model available. Add a Gemini, OpenAI, or Anthropic key "
+                "in Settings → AI Keys (or open a file in VS Code so I can read it directly)."
+            )
 
-        # Pick vision model based on which provider the client is using
-        gemini_key = cfg.get("gemini_api_key", "")
-        if gemini_key:
-            vision_model = cfg.get("gemini_model", "gemini-3.8-flash")
-        elif cfg.get("nvidia_api_key", ""):
-            vision_model = cfg.get("nvidia_model", "moonshotai/kimi-k3")
-        else:
-            vision_model = cfg.get("groq_model", "openai/gpt-oss-120b")
-
-        response = vision_client.chat.completions.create(
-            model=vision_model,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": (
-                        "You are DODO, an AI assistant looking at the user's screen. "
-                        "Focus on code, errors, file names, and anything relevant. "
-                        "Be concise and actionable.\n\n"
-                        f"User's question: {question}"
-                    )},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:{mime};base64,{img_b64}"
-                    }}
-                ]
-            }],
-            max_tokens=2048,
-            temperature=0.3,
-        )
-
-        _cleanup_temp()
-        return response.choices[0].message.content.strip()
+        last_err = None
+        for vision_client, vision_model in candidates:
+            try:
+                response = vision_client.chat.completions.create(
+                    model=vision_model,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": (
+                                "You are DODO, an AI assistant looking at the user's screen. "
+                                "Focus on code, errors, file names, and anything relevant. "
+                                "Be concise and actionable.\n\n"
+                                f"User's question: {question}"
+                            )},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:{mime};base64,{img_b64}"
+                            }}
+                        ]
+                    }],
+                    max_tokens=2048,
+                    temperature=0.3,
+                    timeout=20,
+                )
+                text = (response.choices[0].message.content or "").strip() if response.choices else ""
+                if text:
+                    _cleanup_temp()
+                    return text
+            except Exception as inner_e:
+                last_err = inner_e
+        raise RuntimeError(str(last_err or "No vision response"))
 
     except Exception as e:
         _cleanup_temp()

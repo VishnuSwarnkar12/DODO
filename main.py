@@ -53,7 +53,7 @@ def on_voice_status(state: str):
 # ── Agent loop (runs in background thread) ────────────────────────────────────
 
 def processing_loop():
-    """Picks commands from queue, sends to router, speaks response."""
+    """Picks commands (text or file attachment payloads) from queue, executes, speaks response."""
     from core.router import route as agent_process
     from core import speech
     while True:
@@ -62,13 +62,36 @@ def processing_loop():
         except queue.Empty:
             continue
 
+        # Handle structured payloads (e.g., file/image attachments from UI)
+        if isinstance(cmd, dict) and cmd.get("__type__") == "file_message":
+            text = cmd.get("text", "")
+            file_path = cmd.get("file_path", "")
+            fname = os.path.basename(file_path) if file_path else "attachment"
+            ui_status("PROCESSING")
+            if not cmd.get("already_displayed"):
+                ui_chat(f"📎 {fname}" + (f"\n{text}" if text else ""), sender="user")
+            ui_log("file_operation", f"Attachment: {fname}")
+
+            try:
+                from core.agent import process_with_attachment
+                response = process_with_attachment(text, file_path)
+            except Exception as e:
+                response = f"Something went wrong reading '{fname}': {str(e)[:120]}"
+
+            ui_chat(response, sender="dodo")
+            ui_log("agent", f"-> {response[:60]}")
+            ui_status("SPEAKING")
+            speech.speak(response, on_done=lambda: ui_status("IDLE"))
+            continue
+
+        cmd_str = str(cmd)
         ui_status("PROCESSING")
-        ui_chat(cmd, sender="user")
-        ui_log("system_command", f"Command: {cmd}")
+        ui_chat(cmd_str, sender="user")
+        ui_log("system_command", f"Command: {cmd_str}")
 
         # Route to fastest handler (local executor or LLM)
         try:
-            response = agent_process(cmd)
+            response = agent_process(cmd_str)
         except Exception as e:
             response = f"Something went wrong: {str(e)[:100]}"
 
@@ -175,19 +198,19 @@ def preflight_check() -> bool:
     if not os.path.exists(CONFIG_PATH):
         issues.append("config.json not found.")
 
-    # 2. API key set for active online provider?
+    # 2. At least one valid API key set when online_mode is enabled?
     cfg = load_config()
     if cfg.get("online_mode", True):
-        provider = str(cfg.get("ai_provider", "groq")).lower()
-        key_map = {
-            "groq": "groq_api_key",
-            "gemini": "gemini_api_key",
-            "nvidia": "nvidia_api_key",
-        }
-        key_name = key_map.get(provider, "groq_api_key")
-        key = cfg.get(key_name, "")
-        if not key or key.startswith("YOUR_") or len(key) < 15:
-            issues.append(f"{provider.capitalize()} API key ({key_name}) is missing or not set in config.json.")
+        try:
+            from core.model_manager import has_any_valid_api_key
+            has_key = has_any_valid_api_key(cfg)
+        except Exception:
+            has_key = any(
+                (cfg.get(k) or "").strip() and not str(cfg.get(k)).startswith("YOUR_")
+                for k in ("groq_api_key", "gemini_api_key", "openai_api_key", "anthropic_api_key", "nvidia_api_key")
+            )
+        if not has_key:
+            issues.append("No valid AI API key configured in config.json (Groq, Gemini, OpenAI, Anthropic, or NVIDIA).")
 
     # 3. memory/ folder writable?
     try:

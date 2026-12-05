@@ -1460,15 +1460,30 @@ def _execute_tool(name: str, args: dict) -> str:
         elif name == "detect_objects":
             from core.object_recognition import recognize_objects_summary
             image_path = args.get("image_path", "")
+            source = (args.get("source") or "").lower()
             if image_path and os.path.exists(image_path):
                 return recognize_objects_summary(image_path)
-            # No path given — try to capture the screen
+            if source == "screen":
+                try:
+                    import skills.screen_monitor as sm
+                    img_b64 = sm.capture_screen()
+                    return recognize_objects_summary(img_b64)
+                except Exception as cap_err:
+                    return f"Could not capture screen for detection: {str(cap_err)[:100]}"
+            # Try camera first (what user expects for real-world object recognition), else screen
+            try:
+                import skills.webcam_vision as wv
+                res = wv.detect_objects_camera()
+                if res and "Could not access your webcam" not in res:
+                    return res
+            except Exception:
+                pass
             try:
                 import skills.screen_monitor as sm
                 img_b64 = sm.capture_screen()
                 return recognize_objects_summary(img_b64)
             except Exception as cap_err:
-                return f"Could not capture screen for detection: {str(cap_err)[:100]}"
+                return f"Could not detect objects from camera or screen: {str(cap_err)[:100]}"
 
         elif name == "look_through_camera":
             import skills.webcam_vision as wv
@@ -1549,102 +1564,136 @@ def _execute_tool(name: str, args: dict) -> str:
 
 # ── Vision query ──────────────────────────────────────────────────────────────
 
-def vision_query(image_path_or_b64: str, question: str = "Describe this image in detail.") -> str:
+def _encode_image_for_vision(image_path_or_b64: str, max_dim: int = 1280) -> tuple[str | None, str | None]:
     """
-    Send an image to the best available vision-capable model and return the answer.
-    Accepts a file path or a base64 data URI string.
+    Convert a file path or data URI to an optimized data URI string for Vision LLMs.
+    Returns (data_uri, error_message).
     """
-    import base64, mimetypes
-    from core.model_manager import get_vision_client_and_model
+    import base64
+    import io
+    import mimetypes
 
-    client, model = get_vision_client_and_model()
-    if not client or not model:
-        return (
-            "⚠️ No vision-capable model found.\n"
-            "Add a Gemini API key (gemini-flash-lite-latest supports vision) or "
-            "an OpenAI key (gpt-4o) in Settings → AI Keys, then click 'Test & Discover'."
-        )
-
-    # Build image content
     if image_path_or_b64.startswith("data:"):
-        # Already a data URI
-        image_content = {"type": "image_url", "image_url": {"url": image_path_or_b64}}
-    else:
-        # File path → encode to base64
-        path = image_path_or_b64
-        if not os.path.exists(path):
-            return f"⚠️ Image file not found: {path}"
+        return image_path_or_b64, None
+
+    path = image_path_or_b64
+    if not os.path.exists(path):
+        return None, f"⚠️ Image file not found: {path}"
+
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            img = img.convert("RGB")
+            ratio = min(max_dim / max(img.size[0], 1), max_dim / max(img.size[1], 1))
+            if ratio < 1:
+                img = img.resize((int(img.size[0] * ratio), int(img.size[1] * ratio)), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{b64}", None
+    except Exception:
         mime, _ = mimetypes.guess_type(path)
         mime = mime or "image/jpeg"
         with open(path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        image_content = {
-            "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{b64}"}
-        }
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        return f"data:{mime};base64,{b64}", None
 
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{
-                "role": "user",
-                "content": [
-                    image_content,
-                    {"type": "text", "text": question}
-                ]
-            }],
-            max_tokens=1024,
-            temperature=0.3,
+
+def vision_query(image_path_or_b64: str, question: str = "Describe this image in detail.") -> str:
+    """
+    Send an image to the best available vision-capable model (with automatic failover
+    across all configured vision providers) and return the answer.
+    """
+    from core.model_manager import get_all_vision_candidates, on_model_failure
+
+    candidates = get_all_vision_candidates()
+    if not candidates:
+        return (
+            "⚠️ No vision-capable model found.\n"
+            "Add a Gemini key (free, supports vision), OpenAI key (GPT-4o), or Anthropic key "
+            "in Settings → AI Keys, then click 'Test & Discover Models'."
         )
-        return resp.choices[0].message.content.strip()
-    except Exception as e:
-        return f"Vision analysis failed: {str(e)[:200]}"
+
+    data_uri, err = _encode_image_for_vision(image_path_or_b64)
+    if err or not data_uri:
+        return err or "⚠️ Could not load image."
+
+    image_content = {"type": "image_url", "image_url": {"url": data_uri}}
+    last_err = ""
+
+    for client, model in candidates:
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        image_content,
+                        {"type": "text", "text": question or "Describe this image in detail."},
+                    ],
+                }],
+                max_tokens=1024,
+                temperature=0.3,
+                timeout=20,
+            )
+            text = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+            if text:
+                return text
+            last_err = f"{model} returned an empty response"
+        except Exception as exc:
+            last_err = str(exc)
+            if any(k in last_err for k in ["404", "410", "400", "not found", "gone", "no longer"]):
+                on_model_failure(model, last_err)
+
+    return f"⚠️ Vision analysis failed across available vision models ({last_err[:150]})."
 
 
 # ── File attachment entry point ───────────────────────────────────────────────
 
 def process_with_attachment(user_message: str, file_path: str) -> str:
     """
-    Process a user message that includes a file attachment (PDF, image, docx, text, etc.).
-    Automatically routes to vision_query for images if a vision model is available,
-    or extracts text and passes it as context for other file types.
+    Process a user message that includes a file attachment (PDF, Word .docx, image, text, etc.).
+    Automatically routes images to vision_query(), or extracts document text and answers cleanly.
     """
     global _history
     _ensure_init()
-    log_command(f"[attachment] {os.path.basename(file_path)}: {user_message}", "agent")
+    fname_fallback = os.path.basename(file_path) if file_path else "attachment"
+    log_command(f"[attachment] {fname_fallback}: {user_message}", "agent")
 
     try:
         import skills.file_reader as fr
-        from core.model_manager import active_model_has_capability
+        from core.model_manager import (
+            active_model_has_capability,
+            get_client_and_model as _gcam,
+            on_model_failure,
+        )
 
         file_data = fr.read_file_for_ai(file_path)
         icon = fr.get_file_icon(file_path)
 
         if file_data.get("error"):
-            return f"❌ Could not read file: {file_data['error']}"
+            err_msg = file_data.get("summary") or file_data.get("content") or "Unsupported or unreadable file."
+            return f"❌ Could not read {fname_fallback}: {err_msg}"
 
         ftype = file_data.get("type", "text")
-        fname = file_data.get("filename", os.path.basename(file_path))
+        fname = file_data.get("filename", fname_fallback)
 
         if ftype == "image":
-            # Route to vision model
             q = user_message.strip() or "Describe this image in detail."
             vision_result = vision_query(file_path, q)
-            # Save to history and return
             reply = f"{icon} **{fname}**\n\n{vision_result}"
-            _history.append({"role": "user",    "content": f"[Image: {fname}] {user_message}"})
-            _history.append({"role": "assistant","content": reply})
+            _history.append({"role": "user", "content": f"[Image: {fname}] {q}"})
+            _history.append({"role": "assistant", "content": reply})
             if len(_history) > _MAX_HISTORY:
                 _history = _history[-_MAX_HISTORY:]
             save_chat_history(_history)
             return reply
 
-        # For text/PDF/DOCX: build augmented message with file content as context
+        # Text / PDF / DOCX / code / CSV
         has_vision = active_model_has_capability("vision")
-        messages = fr.prepare_messages_with_file(user_message, file_path, has_vision)
+        prompt_msg = user_message.strip() or f"Please read and summarize '{fname}' concisely, highlighting key points."
+        messages = fr.prepare_messages_with_file(prompt_msg, file_path, has_vision)
 
-        # Run through the full agent loop with pre-built messages
-        from core.model_manager import get_client_and_model as _gcam, on_model_failure
         client, model = _gcam()
         if not client or not model:
             return "⚠️ No working AI model found. Check your API keys in Settings."
@@ -1652,28 +1701,45 @@ def process_with_attachment(user_message: str, file_path: str) -> str:
         name = get_user_name()
         facts = get_facts_string()
         system = _SYSTEM_PROMPT.format(name=name, facts=facts)
-        # Inject system prompt at front
-        messages = [{"role": "system", "content": system}] + messages
+        full_messages = [{"role": "system", "content": system}] + messages
 
-        resp = _llm_call(client, model=model, messages=messages,
-                         tools=TOOLS_CORE, tool_choice="auto",
-                         temperature=0.5, max_tokens=2048)
-        reply = (resp.choices[0].message.content or "").strip() or "Done."
+        try:
+            resp = _llm_call(
+                client,
+                model=model,
+                messages=full_messages,
+                temperature=0.4,
+                max_tokens=2048,
+            )
+        except Exception as first_err:
+            fb_client, fb_model = on_model_failure(model, str(first_err))
+            if not fb_client or not fb_model:
+                raise
+            resp = _llm_call(
+                fb_client,
+                model=fb_model,
+                messages=full_messages,
+                temperature=0.4,
+                max_tokens=2048,
+            )
 
-        prefix = f"{icon} *{fname}*\n\n"
-        full_reply = prefix + reply
+        reply = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+        if not reply:
+            reply = f"I read `{fname}` ({file_data.get('summary', '')}), but got an empty reply. Try asking a specific question about it."
 
-        _history.append({"role": "user",    "content": f"[File: {fname}] {user_message}"})
-        _history.append({"role": "assistant","content": full_reply})
+        meta_line = file_data.get("summary", "")
+        header = f"{icon} **{fname}**" + (f" ({meta_line})" if meta_line else "")
+        full_reply = f"{header}\n\n{reply}"
+
+        _history.append({"role": "user", "content": f"[File: {fname}] {prompt_msg}"})
+        _history.append({"role": "assistant", "content": full_reply})
         if len(_history) > _MAX_HISTORY:
             _history = _history[-_MAX_HISTORY:]
         save_chat_history(_history)
         return full_reply
 
     except Exception as e:
-        # Fallback: just prepend the filename to a normal message
-        fallback_msg = f"[User attached file: {os.path.basename(file_path)}]\n{user_message}"
-        return process(fallback_msg)
+        return f"⚠️ Could not process attached file `{fname_fallback}`: {str(e)[:180]}"
 
 
 # ── Agent state ───────────────────────────────────────────────────────────────

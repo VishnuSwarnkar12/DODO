@@ -54,7 +54,8 @@ _LOCAL_INTENTS = {
     "play_music", "stop_music",
     "self_update", "update_history", "push_update",
     "email",
-    "analyze_screen", "camera_vision", "camera_preview",
+    "analyze_screen", "camera_vision", "camera_preview", "camera_preview_stop",
+    "object_detection", "face_expression",
     "weather",
     "web_search", "search_news", "stackoverflow", "wikipedia",
     "github_trending", "pypi_info", "summarize",
@@ -144,6 +145,7 @@ _TOOL_SIGNALS = [
     "screenshot", "remind", "reminder", "volume", "wifi", "bluetooth",
     "code", "write a program", "write code", "script", "debug",
     "summarize", "summary of", "read this", "what's on my screen",
+    "camera", "webcam", "object", "objects", "recognize", "recognise", "detect", "holding", "expression",
 ]
 
 
@@ -187,21 +189,39 @@ def _fast_llm(user_message: str) -> str:
     This is 3-5x faster than the full agent call.
     """
     try:
-        from core.agent import _get_client, _get_model, _cached_load_config
-        client = _get_client()
-        model = _get_model()
+        from core.model_manager import get_client_and_model, on_model_failure
+        client, model = get_client_and_model()
+        if not client or not model:
+            return "⚠️ No working AI model found. Add an API key in Settings → AI Keys."
 
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": _FAST_SYSTEM},
-                {"role": "user",   "content": user_message},
-            ],
-            temperature=0.7,
-            max_tokens=512,
-        )
-        reply = (response.choices[0].message.content or "").strip()
-        return reply if reply else "Sure!"
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": _FAST_SYSTEM},
+                    {"role": "user",   "content": user_message},
+                ],
+                temperature=0.7,
+                max_tokens=512,
+            )
+            reply = (response.choices[0].message.content or "").strip()
+            return reply if reply else "Sure!"
+        except Exception as err:
+            fb_client, fb_model = on_model_failure(model, str(err))
+            if fb_client and fb_model:
+                response = fb_client.chat.completions.create(
+                    model=fb_model,
+                    messages=[
+                        {"role": "system", "content": _FAST_SYSTEM},
+                        {"role": "user",   "content": user_message},
+                    ],
+                    temperature=0.7,
+                    max_tokens=512,
+                )
+                reply = (response.choices[0].message.content or "").strip()
+                if reply:
+                    return reply
+            raise
     except Exception as e:
         # Fallback: try full agent
         try:

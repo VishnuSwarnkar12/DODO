@@ -209,21 +209,25 @@ class ControlPanel(ctk.CTk):
         self._model_btn.pack(side="right", padx=20)
 
     def _get_current_model_label(self) -> str:
-        """Return abbreviated current model name for display."""
+        """Return abbreviated current model name instantly (no blocking network probes)."""
         if self._current_model_id:
             return self._abbreviate_model(self._current_model_id)
-        # Try to get from model_manager
         try:
             import core.model_manager as mm
-            client, model_id = mm.get_client_and_model()
+            model_id = mm.get_cached_active_model_id()
             if model_id:
                 self._current_model_id = model_id
                 return self._abbreviate_model(model_id)
         except Exception:
             pass
-        # Fallback to config
         provider = self._config.get("ai_provider", "groq")
-        fallbacks = {"groq": "gpt-oss-20b", "gemini": "gemini-flash-lite", "nvidia": "kimi-k3"}
+        fallbacks = {
+            "groq": "gpt-oss-20b",
+            "gemini": "gemini-3.1-flash-lite",
+            "nvidia": "nemotron-3.5",
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-sonnet-4-5",
+        }
         return fallbacks.get(provider, "gpt-oss-20b")
 
     @staticmethod
@@ -240,24 +244,22 @@ class ControlPanel(ctk.CTk):
         return model_id
 
     def _open_model_panel(self):
-        """Open floating model selector panel."""
-        # Close any existing panel
+        """Open floating model selector panel with capabilities & what you can do."""
         if self._model_panel and self._model_panel.winfo_exists():
             self._model_panel.destroy()
             self._model_panel = None
             return
 
         panel = ctk.CTkToplevel(self)
-        panel.title("Available Models")
-        panel.geometry("520x440")
+        panel.title("Available Models & Capabilities")
+        panel.geometry("580x520")
         panel.resizable(False, True)
         panel.configure(fg_color=BG)
         panel.attributes("-topmost", True)
         self._model_panel = panel
 
-        # Position below the model button
         try:
-            bx = self._model_btn.winfo_rootx()
+            bx = max(20, self._model_btn.winfo_rootx() - 360)
             by = self._model_btn.winfo_rooty() + self._model_btn.winfo_height() + 4
             panel.geometry(f"+{bx}+{by}")
         except Exception:
@@ -267,69 +269,92 @@ class ControlPanel(ctk.CTk):
         title_row = ctk.CTkFrame(panel, fg_color=SIDEBAR, height=44, corner_radius=0)
         title_row.pack(fill="x")
         title_row.pack_propagate(False)
-        ctk.CTkLabel(title_row, text="Available Models",
-                     font=ctk.CTkFont("Consolas", 13, "bold"), text_color=ACCENT
-                     ).pack(side="left", padx=16, pady=10)
+        ctk.CTkLabel(
+            title_row, text="Available Models",
+            font=ctk.CTkFont("Consolas", 13, "bold"), text_color=ACCENT,
+        ).pack(side="left", padx=16, pady=10)
 
         refresh_btn = ctk.CTkButton(
-            title_row, text="↻ Refresh", width=80, height=28, corner_radius=6,
+            title_row, text="↻ Probe Keys", width=100, height=28, corner_radius=6,
             fg_color=SURFACE_ALT, hover_color=ACCENT_SOFT, text_color=ACCENT,
-            font=ctk.CTkFont("Segoe UI", 11), command=lambda: self._refresh_models(scroll_frame, status_lbl),
+            font=ctk.CTkFont("Segoe UI", 11),
+            command=lambda: self._refresh_models(scroll_frame, status_lbl, cap_lbl),
         )
         refresh_btn.pack(side="right", padx=12, pady=8)
 
+        # Active model capability banner ("What you can do with this model")
+        cap_card = ctk.CTkFrame(panel, fg_color=SURFACE, corner_radius=10)
+        cap_card.pack(fill="x", padx=12, pady=(10, 4))
+        cap_lbl = ctk.CTkLabel(
+            cap_card, text="", justify="left", anchor="w", wraplength=530,
+            font=ctk.CTkFont("Segoe UI", 11), text_color=TEXT,
+        )
+        cap_lbl.pack(fill="x", padx=12, pady=8)
+
         # Status line
-        status_lbl = ctk.CTkLabel(panel, text="Loading models…",
-                                  font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED)
-        status_lbl.pack(anchor="w", padx=16, pady=(6, 2))
+        status_lbl = ctk.CTkLabel(
+            panel, text="Loading models…",
+            font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED,
+        )
+        status_lbl.pack(anchor="w", padx=16, pady=(4, 2))
 
         # Scrollable model list
         scroll_frame = ctk.CTkScrollableFrame(panel, fg_color="transparent")
         scroll_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
-        # Load models
-        self._populate_model_list(scroll_frame, status_lbl)
+        self._populate_model_list(scroll_frame, status_lbl, cap_lbl)
 
-    def _populate_model_list(self, scroll_frame: ctk.CTkScrollableFrame, status_lbl: ctk.CTkLabel):
-        """Fill the model list from model_manager."""
-        # Clear existing
+    def _populate_model_list(self, scroll_frame: ctk.CTkScrollableFrame,
+                             status_lbl: ctk.CTkLabel,
+                             cap_lbl: Optional[ctk.CTkLabel] = None):
+        """Fill the model list and active-model capability guide from model_manager."""
+        if not scroll_frame.winfo_exists():
+            return
         for w in scroll_frame.winfo_children():
             w.destroy()
 
         try:
             import core.model_manager as mm
             models = mm.get_available_models()
+            active_id = mm.get_cached_active_model_id() or self._current_model_id or ""
         except Exception as e:
             ctk.CTkLabel(scroll_frame, text=f"⚠ Could not load models: {e}",
                          text_color=DANGER, font=ctk.CTkFont("Segoe UI", 11)).pack(pady=20)
-            status_lbl.configure(text="Error loading models")
+            if status_lbl.winfo_exists():
+                status_lbl.configure(text="Error loading models")
             return
+
+        if cap_lbl and cap_lbl.winfo_exists():
+            if active_id:
+                try:
+                    guide = mm.get_model_usage_guide(active_id)
+                    cap_lbl.configure(
+                        text=f"Active: {self._abbreviate_model(active_id)}\n" + "\n".join(guide)
+                    )
+                except Exception:
+                    cap_lbl.configure(text=f"Active: {active_id}")
+            else:
+                cap_lbl.configure(text="No active model — add an API key in Settings → AI Keys.")
 
         if not models:
-            ctk.CTkLabel(scroll_frame, text="No models found. Add API keys in Settings.",
+            ctk.CTkLabel(scroll_frame, text="No models found. Add API keys in Settings → AI Keys.",
                          text_color=MUTED, font=ctk.CTkFont("Segoe UI", 12)).pack(pady=30)
-            status_lbl.configure(text="0 models found")
+            if status_lbl.winfo_exists():
+                status_lbl.configure(text="0 models found")
             return
 
-        # Count providers
         providers = set(m.get("provider", "unknown") for m in models)
-        status_lbl.configure(text=f"{len(models)} models across {len(providers)} provider(s)")
-
-        # Get active model
-        active_id = self._current_model_id
-        try:
-            import core.model_manager as mm
-            _, active_id_live = mm.get_client_and_model()
-            if active_id_live:
-                active_id = active_id_live
-        except Exception:
-            pass
+        if status_lbl.winfo_exists():
+            status_lbl.configure(
+                text=f"{len(models)} model(s) across {len(providers)} provider(s)  ·  Click any row to switch"
+            )
 
         for model in models:
             mid   = model.get("id", "")
             prov  = model.get("provider", "?").upper()
             caps  = model.get("capabilities", [])
             lat   = model.get("latency_ms")
+            desc  = model.get("description", "")
             is_active = (mid == active_id)
 
             row = ctk.CTkFrame(
@@ -342,22 +367,22 @@ class ControlPanel(ctk.CTk):
             inner = ctk.CTkFrame(row, fg_color="transparent")
             inner.pack(fill="x", padx=12, pady=8)
 
-            # Active indicator
+            top_line = ctk.CTkFrame(inner, fg_color="transparent")
+            top_line.pack(fill="x")
+
             if is_active:
-                ctk.CTkLabel(inner, text="●", text_color=ACCENT,
+                ctk.CTkLabel(top_line, text="●", text_color=ACCENT,
                              font=ctk.CTkFont("Segoe UI", 10)).pack(side="left", padx=(0, 4))
 
-            # Provider badge
             badge = ctk.CTkLabel(
-                inner, text=prov, width=56, height=20, corner_radius=4,
+                top_line, text=prov, width=66, height=20, corner_radius=4,
                 fg_color=SURFACE_ALT, text_color=ACCENT,
                 font=ctk.CTkFont("Segoe UI", 9, "bold"),
             )
             badge.pack(side="left", padx=(0, 8))
 
-            # Model name
             name_lbl = ctk.CTkLabel(
-                inner,
+                top_line,
                 text=self._abbreviate_model(mid),
                 font=ctk.CTkFont("Segoe UI", 12, "bold" if is_active else "normal"),
                 text_color=ACCENT if is_active else TEXT,
@@ -365,64 +390,88 @@ class ControlPanel(ctk.CTk):
             )
             name_lbl.pack(side="left", fill="x", expand=True)
 
-            # Capability icons
             cap_icons = []
-            if "vision" in caps:  cap_icons.append("👁️")
-            if "tools"  in caps:  cap_icons.append("🔧")
-            if "fast"   in caps:  cap_icons.append("⚡")
-            if "smart"  in caps:  cap_icons.append("🧠")
+            if "vision" in caps: cap_icons.append("👁️")
+            if "tools"  in caps: cap_icons.append("🔧")
+            if "fast"   in caps: cap_icons.append("⚡")
+            if "smart"  in caps: cap_icons.append("🧠")
             if cap_icons:
-                ctk.CTkLabel(inner, text=" ".join(cap_icons),
-                             font=ctk.CTkFont("Segoe UI", 11), text_color=TEXT
-                             ).pack(side="left", padx=6)
+                ctk.CTkLabel(top_line, text=" ".join(cap_icons),
+                             font=ctk.CTkFont("Segoe UI", 11), text_color=TEXT).pack(side="left", padx=6)
 
-            # Latency
-            if lat is not None:
+            if lat:
                 lat_text = f"{lat/1000:.1f}s" if lat >= 1000 else f"{lat}ms"
-                ctk.CTkLabel(inner, text=lat_text, width=46,
-                             font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED
-                             ).pack(side="left", padx=4)
+                ctk.CTkLabel(top_line, text=lat_text, width=48,
+                             font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED).pack(side="left", padx=4)
 
-            # Click to select
+            sub_lbl = ctk.CTkLabel(
+                inner,
+                text=desc or "Chat",
+                font=ctk.CTkFont("Segoe UI", 10),
+                text_color=MUTED, anchor="w",
+            )
+            sub_lbl.pack(fill="x", padx=(4, 0), pady=(2, 0))
+
             def _select(model_id=mid):
                 self._switch_model(model_id)
 
-            row.bind("<Button-1>", lambda e, fn=_select: fn())
-            inner.bind("<Button-1>", lambda e, fn=_select: fn())
-            name_lbl.bind("<Button-1>", lambda e, fn=_select: fn())
+            for w in (row, inner, top_line, name_lbl, badge, sub_lbl):
+                w.bind("<Button-1>", lambda e, fn=_select: fn())
 
-    def _refresh_models(self, scroll_frame: ctk.CTkScrollableFrame, status_lbl: ctk.CTkLabel):
-        """Call discover_all_async and refresh the list when done."""
-        status_lbl.configure(text="⟳ Discovering models…", text_color=ACCENT)
+    def _refresh_models(self, scroll_frame: ctk.CTkScrollableFrame,
+                        status_lbl: ctk.CTkLabel,
+                        cap_lbl: Optional[ctk.CTkLabel] = None):
+        """Call discover_all_async and safely update UI when done."""
+        if status_lbl.winfo_exists():
+            status_lbl.configure(text="⟳ Probing live models across all keys…", text_color=ACCENT)
         try:
             import core.model_manager as mm
-            def _done(models):
-                self.after(0, lambda: self._populate_model_list(scroll_frame, status_lbl))
+            def _done(_models):
+                def _ui():
+                    if scroll_frame.winfo_exists():
+                        self._populate_model_list(scroll_frame, status_lbl, cap_lbl)
+                    mid = mm.get_cached_active_model_id()
+                    if mid:
+                        self._current_model_id = mid
+                        if self._model_btn and self._model_btn.winfo_exists():
+                            self._model_btn.configure(text=f"⬡ {self._abbreviate_model(mid)} ▾")
+                self.after(0, _ui)
             mm.discover_all_async(_done)
         except Exception as e:
-            status_lbl.configure(text=f"Error: {e}", text_color=DANGER)
+            if status_lbl.winfo_exists():
+                status_lbl.configure(text=f"Error: {e}", text_color=DANGER)
 
     def _switch_model(self, model_id: str):
-        """Switch active model and close panel."""
+        """Switch active model, close popup, and report capabilities in chat."""
+        caps_line = ""
+        guide_lines = []
         try:
             import core.model_manager as mm
             mm.switch_model(model_id)
+            caps_line = mm.get_model_capabilities_text(model_id)
+            guide_lines = mm.get_model_usage_guide(model_id)
         except Exception as e:
             print(f"[DODO] switch_model error: {e}")
+
         self._current_model_id = model_id
-        # Update header button label
+        self._config = load_config()
         try:
             if self._model_btn and self._model_btn.winfo_exists():
                 self._model_btn.configure(text=f"⬡ {self._abbreviate_model(model_id)} ▾")
         except Exception:
             pass
-        # Close panel
         try:
             if self._model_panel and self._model_panel.winfo_exists():
                 self._model_panel.destroy()
                 self._model_panel = None
         except Exception:
             pass
+        if caps_line:
+            msg = f"Switched to {model_id}\n{caps_line}"
+            if guide_lines:
+                msg += "\n" + "\n".join(guide_lines)
+            self.add_chat(msg, "dodo")
+            self.add_log("system_command", f"Model: {self._abbreviate_model(model_id)}")
 
     def _build_input_bar(self, parent):
         """Build the bottom input bar with attachment chip support."""
@@ -481,7 +530,7 @@ class ControlPanel(ctk.CTk):
             inner, text="📷", width=40, height=40, corner_radius=20,
             fg_color=SURFACE_ALT, hover_color="#253040",
             text_color=ACCENT, font=ctk.CTkFont("Segoe UI", 16),
-            command=lambda: self._inject_command("look through my camera and tell me what you see"),
+            command=lambda: self._inject_command("look through my camera and recognize objects"),
         )
         self._cam_btn.pack(side="left", padx=(0, 6))
 
@@ -613,9 +662,9 @@ class ControlPanel(ctk.CTk):
         qa.pack(fill="x")
         actions = [
             ("📸  Screenshot", self._show_screenshot_hud),
-            ("📷  Webcam", lambda: self._inject_command("look through my camera and tell me what you see")),
+            ("🔍  Detect Objects", lambda: self._inject_command("recognize objects in camera")),
+            ("🎥  Live Camera", lambda: self._inject_command("show camera preview")),
             ("🔋  Battery", lambda: self._inject_command("battery status")),
-            ("🌐  My Blog", lambda: self._inject_command("open my blog")),
             ("🔒  Lock", lambda: self._inject_command("lock screen"))
         ]
         for label, cmd_fn in actions:
@@ -1029,7 +1078,7 @@ class ControlPanel(ctk.CTk):
                                               self._config.get("groq_api_key", ""), show="•")
         self._s_nvidia = self._settings_entry(ai, "NVIDIA API key",
                                               self._config.get("nvidia_api_key", ""), show="•")
-        ctk.CTkLabel(ai, text="💡 NVIDIA key enables vision (screen analysis)",
+        ctk.CTkLabel(ai, text="💡 Add any API key(s) below — Gemini (free), OpenAI (GPT-4o), or Anthropic unlock 👁️ Vision",
                      font=ctk.CTkFont("Segoe UI", 10), text_color=MUTED
                      ).pack(anchor="w", padx=18, pady=(2, 8))
 
@@ -1117,14 +1166,17 @@ class ControlPanel(ctk.CTk):
             self._s_ep_name = self._s_ep_url = self._s_ep_key = None
 
     def _save_ai_keys(self):
-        """Save OpenAI + Anthropic + custom endpoint keys to config."""
-        openai_key    = self._s_openai.get().strip()    if self._s_openai    else ""
-        anthropic_key = self._s_anthropic.get().strip() if self._s_anthropic else ""
-
-        if openai_key:
-            self._config["openai_api_key"] = openai_key
-        if anthropic_key:
-            self._config["anthropic_api_key"] = anthropic_key
+        """Save all provider keys (Gemini, Groq, NVIDIA, OpenAI, Anthropic, Custom) and reset cache."""
+        if hasattr(self, "_s_gemini") and self._s_gemini:
+            self._config["gemini_api_key"] = self._s_gemini.get().strip()
+        if hasattr(self, "_s_groq") and self._s_groq:
+            self._config["groq_api_key"] = self._s_groq.get().strip()
+        if hasattr(self, "_s_nvidia") and self._s_nvidia:
+            self._config["nvidia_api_key"] = self._s_nvidia.get().strip()
+        if hasattr(self, "_s_openai") and self._s_openai:
+            self._config["openai_api_key"] = self._s_openai.get().strip()
+        if hasattr(self, "_s_anthropic") and self._s_anthropic:
+            self._config["anthropic_api_key"] = self._s_anthropic.get().strip()
 
         # Custom endpoint
         if self._custom_ep_visible and self._s_ep_name and self._s_ep_url and self._s_ep_key:
@@ -1133,39 +1185,69 @@ class ControlPanel(ctk.CTk):
             ep_key  = self._s_ep_key.get().strip()
             if ep_name and ep_url and ep_key:
                 extra = self._config.get("extra_keys", [])
-                # Replace if name exists
                 extra = [e for e in extra if e.get("name") != ep_name]
                 extra.append({"name": ep_name, "base_url": ep_url, "api_key": ep_key})
                 self._config["extra_keys"] = extra
 
         self._save_config_file()
-        if hasattr(self, "_discover_status") and self._discover_status:
-            self._discover_status.configure(text="✅ Keys saved!", text_color=ACCENT)
-            self.after(2500, lambda: self._discover_status.configure(text=""))
+        try:
+            import core.model_manager as mm
+            mm.reset_cache()
+        except Exception:
+            pass
+        try:
+            from core.agent import reset_client
+            reset_client()
+        except Exception:
+            pass
+
+        if hasattr(self, "_discover_status") and self._discover_status and self._discover_status.winfo_exists():
+            self._discover_status.configure(text="✅ Keys saved! Click 'Test & Discover Models' to probe.", text_color=ACCENT)
 
     def _on_discover_models(self):
-        """Trigger model discovery and display results in the status label."""
-        if hasattr(self, "_discover_status") and self._discover_status:
-            self._discover_status.configure(text="⟳ Discovering…", text_color=ACCENT)
+        """Save all entered API keys, probe accessible models in parallel, pick best & report capabilities."""
+        if hasattr(self, "_discover_status") and self._discover_status and self._discover_status.winfo_exists():
+            self._discover_status.configure(text="⟳ Saving keys & probing models across all providers…", text_color=ACCENT)
 
-        # Save current keys first so discovery can use them
         self._save_ai_keys()
 
         def _done(models):
-            if not models:
-                msg = "No models found — check your API keys."
-                color = DANGER
-            else:
-                providers = set(m.get("provider", "?") for m in models)
-                msg = f"✅ {len(models)} models found across {len(providers)} provider(s)"
-                color = ACCENT
-            self.after(0, lambda: self._discover_status.configure(text=msg, text_color=color))
+            def _ui():
+                if not models:
+                    msg = "No working models found — check your API keys."
+                    color = DANGER
+                else:
+                    import core.model_manager as mm
+                    providers = set(m.get("provider", "?") for m in models)
+                    best_id = mm.get_cached_active_model_id() or models[0]["id"]
+                    vision_cnt = sum(1 for m in models if "vision" in m.get("capabilities", []))
+                    msg = (
+                        f"✅ {len(models)} working model(s) across {len(providers)} provider(s) "
+                        f"({vision_cnt} vision)  ·  Best: {self._abbreviate_model(best_id)}"
+                    )
+                    color = ACCENT
+                    self._current_model_id = best_id
+                    if self._model_btn and self._model_btn.winfo_exists():
+                        self._model_btn.configure(text=f"⬡ {self._abbreviate_model(best_id)} ▾")
+                    # Post helpful summary of discovered models & what you can do with best model
+                    guide = mm.get_model_usage_guide(best_id)
+                    chat_summary = (
+                        f"🔍 Discovered {len(models)} model(s) across {', '.join(sorted(providers))}.\n"
+                        f"Selected best model: {best_id}\n"
+                        + "\n".join(guide)
+                        + "\n\nClick the model badge in the top-right header anytime to switch models."
+                    )
+                    self.add_chat(chat_summary, "dodo")
+
+                if hasattr(self, "_discover_status") and self._discover_status and self._discover_status.winfo_exists():
+                    self._discover_status.configure(text=msg, text_color=color)
+            self.after(0, _ui)
 
         try:
             import core.model_manager as mm
             mm.discover_all_async(_done)
         except Exception as e:
-            if hasattr(self, "_discover_status") and self._discover_status:
+            if hasattr(self, "_discover_status") and self._discover_status and self._discover_status.winfo_exists():
                 self._discover_status.configure(text=f"Error: {e}", text_color=DANGER)
 
     def _settings_entry(self, parent, label: str, value: str, show=None):
@@ -1259,52 +1341,27 @@ class ControlPanel(ctk.CTk):
 
         self._input_box.delete("1.0", "end")
 
-        # Handle attachment
+        # Handle attachment (PDF, Word .docx, image, text/code)
         if self._pending_attachment:
             attachment_path = self._pending_attachment
             self._clear_attachment()
 
-            def _process_with_attachment():
-                try:
-                    import skills.file_reader as fr
-                    file_data = fr.read_file_for_ai(attachment_path)
-
-                    # Determine if model has vision
-                    model_has_vision = False
-                    try:
-                        import core.model_manager as mm
-                        _, mid = mm.get_client_and_model()
-                        models = mm.get_available_models()
-                        for m in models:
-                            if m.get("id") == mid:
-                                model_has_vision = "vision" in m.get("capabilities", [])
-                                break
-                    except Exception:
-                        pass
-
-                    messages = fr.prepare_messages_with_file(
-                        text or "(Please analyze this file)",
-                        attachment_path,
-                        model_has_vision,
-                    )
-                    # Put a special dict in queue so agent can handle it
-                    self.command_queue.put({
-                        "__type__": "file_message",
-                        "text": text or f"[File: {os.path.basename(attachment_path)}]",
-                        "messages": messages,
-                        "file_data": file_data,
-                    })
-                except Exception as e:
-                    # Fallback: just send with file note prepended
-                    fallback = f"[Attached: {os.path.basename(attachment_path)}]\n{text}" if text else f"[Attached: {os.path.basename(attachment_path)}]"
-                    self.command_queue.put(fallback)
-
-            threading.Thread(target=_process_with_attachment, daemon=True).start()
-
-            # Show attachment in chat immediately
             fname = os.path.basename(attachment_path)
-            display_text = f"📎 {fname}" + (f"\n{text}" if text else "")
+            try:
+                import skills.file_reader as fr
+                icon = fr.get_file_icon(attachment_path)
+            except Exception:
+                icon = "📎"
+
+            display_text = f"{icon} {fname}" + (f"\n{text}" if text else "")
             self.add_chat(display_text, "user")
+
+            self.command_queue.put({
+                "__type__": "file_message",
+                "text": text,
+                "file_path": attachment_path,
+                "already_displayed": True,
+            })
         else:
             self.command_queue.put(text)
 
@@ -1371,29 +1428,40 @@ class ControlPanel(ctk.CTk):
         self._config["user_name"] = self._s_name.get().strip() or "Boss"
         self._config["wake_word"] = self._s_wake.get().strip() or "dodo"
         self._config["hotkey"]    = self._s_hotkey.get().strip() or "ctrl+alt+d"
-        self._config["ai_provider"] = self._provider_var.get()
-        gk = self._s_gemini.get().strip()
-        rk = self._s_groq.get().strip()
-        nk = self._s_nvidia.get().strip()
-        if gk:
-            self._config["gemini_api_key"] = gk
-        if rk:
-            self._config["groq_api_key"] = rk
-        if nk:
-            self._config["nvidia_api_key"] = nk
+        old_provider = self._config.get("ai_provider")
+        new_provider = self._provider_var.get()
+        self._config["ai_provider"] = new_provider
+        if new_provider != old_provider:
+            # Clear stale pinned model so model_manager switches cleanly to chosen provider
+            self._config.pop("active_model_id", None)
+            self._config.pop("active_model", None)
+            self._current_model_id = None
 
-        # Save additional keys if visible
+        self._config["gemini_api_key"] = self._s_gemini.get().strip()
+        self._config["groq_api_key"]   = self._s_groq.get().strip()
+        self._config["nvidia_api_key"] = self._s_nvidia.get().strip()
+
         if hasattr(self, "_s_openai") and self._s_openai:
-            ok = self._s_openai.get().strip()
-            if ok:
-                self._config["openai_api_key"] = ok
+            self._config["openai_api_key"] = self._s_openai.get().strip()
         if hasattr(self, "_s_anthropic") and self._s_anthropic:
-            ak = self._s_anthropic.get().strip()
-            if ak:
-                self._config["anthropic_api_key"] = ak
+            self._config["anthropic_api_key"] = self._s_anthropic.get().strip()
+
+        if self._custom_ep_visible and self._s_ep_name and self._s_ep_url and self._s_ep_key:
+            ep_name = self._s_ep_name.get().strip()
+            ep_url  = self._s_ep_url.get().strip()
+            ep_key  = self._s_ep_key.get().strip()
+            if ep_name and ep_url and ep_key:
+                extra = [e for e in self._config.get("extra_keys", []) if e.get("name") != ep_name]
+                extra.append({"name": ep_name, "base_url": ep_url, "api_key": ep_key})
+                self._config["extra_keys"] = extra
 
         self._save_config_file()
         self.user_name = self._config["user_name"]
+        try:
+            import core.model_manager as mm
+            mm.reset_cache()
+        except Exception:
+            pass
         try:
             from core.agent import reset_client
             reset_client()

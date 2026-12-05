@@ -386,12 +386,30 @@ def execute(result: dict, confirm_callback=None) -> str:
                         responses.append(wv.analyze_webcam(value or "What do you see through the camera?"))
                     except Exception as e:
                         responses.append(f"Couldn't analyze camera feed: {e}")
+                elif action == "object_detection":
+                    try:
+                        import skills.webcam_vision as wv
+                        responses.append(wv.detect_objects_camera())
+                    except Exception as e:
+                        responses.append(f"Couldn't recognize objects via camera: {e}")
                 elif action == "camera_preview":
                     try:
                         import skills.webcam_vision as wv
                         responses.append(wv.start_camera_preview())
                     except Exception as e:
                         responses.append(f"Couldn't start camera preview: {e}")
+                elif action == "camera_preview_stop":
+                    try:
+                        import skills.webcam_vision as wv
+                        responses.append(wv.stop_camera_preview())
+                    except Exception as e:
+                        responses.append(f"Couldn't stop camera preview: {e}")
+                elif action == "face_expression":
+                    try:
+                        import skills.face_expression as fe
+                        responses.append(fe.get_current_expression())
+                    except Exception as e:
+                        responses.append(f"Couldn't analyze expression: {e}")
                 elif action == "analyze_screen":
                     try:
                         import skills.screen_monitor as sm

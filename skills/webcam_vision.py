@@ -96,13 +96,40 @@ def capture_webcam_b64(device_index: int = 0, quality: int = 80) -> Tuple[Option
     return b64_str, img
 
 
+def detect_objects_camera(device_index: int = 0) -> str:
+    """
+    Capture a webcam frame and run local YOLOv8 object recognition (+ face expression if person visible).
+    Returns human-readable detections even offline.
+    """
+    b64_str, pil_img = capture_webcam_b64(device_index=device_index)
+    if pil_img is None or b64_str is None:
+        return "⚠️ Could not access your webcam. Make sure no other application is using it."
+
+    parts = []
+    try:
+        yolo_summary = recognize_objects_summary(pil_img)
+        parts.append(f"📷 Camera Object Detection (YOLOv8): {yolo_summary}")
+    except Exception as e:
+        parts.append(f"⚠️ Local YOLOv8 detector unavailable: {e}")
+
+    try:
+        import skills.face_expression as fe
+        face_data = fe.analyze_face(pil_img)
+        if face_data.get("face_detected"):
+            parts.append(f"🙂 Expression: {face_data.get('summary', '')}")
+    except Exception:
+        pass
+
+    return "\n".join(parts) if parts else "📷 Captured camera frame, no objects detected."
+
+
 def analyze_webcam(question: str = "What do you see through the camera?") -> str:
     """
     Look through the webcam and answer what is seen.
     Uses a 2-tier pipeline:
-      1. Local YOLOv8 nano model detects objects instantly (0 ms API latency, 100% offline).
-      2. If vision API is available, sends image + YOLO hints to Vision LLM.
-      3. If vision API is rate-limited or fails, returns YOLO detection summary.
+      1. Local YOLOv8 model detects objects instantly (0 ms API latency, 100% offline).
+      2. Vision LLM (via core.model_manager) analyzes the frame with YOLO detections as context.
+      3. Graceful fallback to YOLOv8 detection summary if no Vision LLM is reachable.
     """
     b64_str, pil_img = capture_webcam_b64()
     if pil_img is None or b64_str is None:
@@ -114,45 +141,24 @@ def analyze_webcam(question: str = "What do you see through the camera?") -> str
     except Exception as e:
         yolo_summary = f"(Local detection error: {e})"
 
-    # Tier 2: Try Vision LLMs (Gemini Vision > NVIDIA Vision, skipping EOL models)
-    cfg = load_config()
-    from openai import OpenAI
-
-    vision_candidates = []
-
-    # Priority 1: Google Gemini Vision
-    gemini_key = cfg.get("gemini_api_key", "")
-    if gemini_key:
-        gemini_model = cfg.get("gemini_model", "gemini-2.0-flash")
-        vision_candidates.append({
-            "name": "Gemini Vision",
-            "client": OpenAI(api_key=gemini_key, base_url="https://generativelanguage.googleapis.com/v1beta/openai/"),
-            "model": gemini_model,
-        })
-
-    # Priority 2: NVIDIA Vision (skip EOL llama-3.2-11b-vision-instruct)
-    nvidia_key = cfg.get("nvidia_api_key", "")
-    nvidia_model = cfg.get("nvidia_model", "")
-    if nvidia_key and nvidia_model and "llama-3.2-11b-vision-instruct" not in nvidia_model:
-        vision_candidates.append({
-            "name": "NVIDIA Vision",
-            "client": OpenAI(api_key=nvidia_key, base_url="https://integrate.api.nvidia.com/v1"),
-            "model": nvidia_model,
-        })
+    # Tier 2: Dynamic Vision LLM candidates from model_manager
+    try:
+        from core.model_manager import get_all_vision_candidates, on_model_failure
+        vision_candidates = get_all_vision_candidates()
+    except Exception:
+        vision_candidates = []
 
     prompt_text = (
         "You are DODO looking through the user's webcam. "
         "Provide an observant, natural, and direct response to the user's question.\n"
-        "- If asked about the person: describe their gender, approximate age, facial features, hair, expressions, and clothing.\n"
-        "- If asked about objects or what they are holding: carefully identify any handheld items, accessories, tools, and background objects.\n"
-        f"- Local object detector noted: {yolo_summary}.\n\n"
+        "- If asked about the person: describe their appearance, facial features, expressions, and clothing.\n"
+        "- If asked about objects or what they are holding: carefully identify handheld items, accessories, tools, and background objects.\n"
+        f"- Local YOLOv8 detector noted: {yolo_summary}.\n\n"
         f"User's Question: {question}"
     )
 
-    for candidate in vision_candidates:
+    for client, model in vision_candidates:
         try:
-            client = candidate["client"]
-            model = candidate["model"]
             response = client.chat.completions.create(
                 model=model,
                 messages=[{
@@ -164,15 +170,23 @@ def analyze_webcam(question: str = "What do you see through the camera?") -> str
                 }],
                 max_tokens=1024,
                 temperature=0.3,
+                timeout=20,
             )
-            content = (response.choices[0].message.content or "").strip()
+            content = (response.choices[0].message.content or "").strip() if response.choices else ""
             if content:
+                if yolo_summary and "Detected:" in yolo_summary:
+                    return f"{content}\n\n🔍 {yolo_summary}"
                 return content
         except Exception as e:
-            logger.warning("%s call failed on webcam frame (%s), trying next provider", candidate["name"], e)
+            logger.warning("Vision model %s failed on webcam frame (%s), trying next candidate", model, e)
+            if any(k in str(e) for k in ("404", "410", "400", "not found", "gone", "no longer")):
+                try:
+                    on_model_failure(model, str(e))
+                except Exception:
+                    pass
 
     # Fallback to local YOLO detection if all cloud vision providers fail
-    return f"📷 Camera feed snapshot (local detection):\n{yolo_summary}"
+    return f"📷 Camera feed snapshot (local YOLOv8 detection):\n{yolo_summary}"
 
 
 def start_camera_preview(device_index: int = 0) -> str:
